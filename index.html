@@ -287,6 +287,8 @@ table.detail .dt{display:inline-block;margin:1px 6px 1px 0;white-space:nowrap}
 .kid-list .d{grid-template-columns:1fr auto}
 .prof h3{margin:0 0 6px}
 .prof .sec{border-top:1px solid var(--line);padding-top:12px;margin-top:12px}
+.sumbox p{margin:0 0 8px;line-height:1.5}.sumbox ul{margin:4px 0 8px;padding-left:20px;line-height:1.5}.sumbox .kicker{font-weight:700}
+@media print{.sumbox{break-inside:avoid}}
 .kv{display:grid;grid-template-columns:minmax(120px,max-content) 1fr;gap:4px 14px;font-size:.9rem}
 .kv dt{color:var(--muted)}.kv dd{margin:0}
 .page-break{break-after:page}
@@ -1345,6 +1347,110 @@ function markChartSvg(marks) {
   });
   return svg + '</svg>';
 }
+/* ---------- Zusammenfassung zum Kind (wird im Planbuch selbst geschrieben, nichts verlässt das Gerät) ---------- */
+const NOTE_WORT = ['', 'Sehr gut', 'Gut', 'Befriedigend', 'Genügend', 'Nicht genügend'];
+const noteWort = v => NOTE_WORT[Math.min(5, Math.max(1, Math.round(v)))];
+const pick = (arr, seed) => arr[Math.abs(seed) % arr.length];
+const seedOf = s => [...s].reduce((n, ch) => (n * 31 + ch.charCodeAt(0)) | 0, 7);
+function markGroups(st) {
+  // Mitschrift-Spalten in Gruppen: Hausübung, Material, Rest (Mitarbeit u. ä.)
+  const g = { hue: [], mat: [], mit: [], text: [] };
+  st.marks.forEach(m => {
+    if (m.text) return g.text.push(m);
+    if (!m.cnt) return;
+    if (/haus/i.test(m.col.title)) g.hue.push(m);
+    else if (/material/i.test(m.col.title)) g.mat.push(m);
+    else g.mit.push(m);
+  });
+  return g;
+}
+const styleCount = (ms, style) => ms.reduce((n, m) => n + m.col.options.filter(o => o.style === style).reduce((k, o) => k + (m.cnt[o.id] || 0), 0), 0);
+const okCount = (ms, re) => ms.reduce((n, m) => n + m.col.options.filter(o => re.test(o.label || '') || (!o.label && o.style === 'good')).reduce((k, o) => k + (m.cnt[o.id] || 0), 0), 0);
+function childSummary(ch) {
+  const st = childStats(ch);
+  const name = ch.s.first || ch.s.last;
+  const seed = seedOf(ch.key);
+  const absatz = [], gespraech = [];
+  // 1. Noten je Fach
+  st.grades.forEach((g, i) => {
+    const fach = g.c.subject || cname(g.c);
+    const t = g.tot;
+    let s = i === 0
+      ? pick([`In ${fach} steht ${name} derzeit bei ${fmtG(t)} (${noteWort(t)}).`, `${name} hat in ${fach} im Moment einen Schnitt von ${fmtG(t)}, das ist ein ${noteWort(t)}.`, `Der aktuelle Stand in ${fach}: ${fmtG(t)}, also ${noteWort(t)}.`], seed)
+      : `In ${fach} liegt der Schnitt bei ${fmtG(t)} (${noteWort(t)}).`;
+    const cats = g.cats.filter(c => c.avg != null);
+    if (cats.length > 1) {
+      const best = cats.reduce((a, b) => b.avg < a.avg ? b : a), worst = cats.reduce((a, b) => b.avg > a.avg ? b : a);
+      if (worst.avg - best.avg >= 1) s += best.avg <= 3 ? ` Am besten läuft es bei ${best.title} (${fmtG(best.avg)}), schwächer bei ${worst.title} (${fmtG(worst.avg)}).` : ` Am stärksten ist ${best.title} (${fmtG(best.avg)}), am schwächsten ${worst.title} (${fmtG(worst.avg)}).`;
+      else s += ` Die Bereiche liegen nah beieinander.`;
+    }
+    // Entwicklung innerhalb eines Bereichs (erste und letzte Note)
+    const trends = cats.filter(c => c.items.length >= 2).map(c => ({ c, d: c.items[c.items.length - 1].v - c.items[0].v }));
+    const up = trends.filter(x => x.d <= -1), down = trends.filter(x => x.d >= 1);
+    if (up.length) s += ` Bei ${up.map(x => x.c.title).join(' und ')} ist eine Verbesserung zu sehen (von ${fmtG(up[0].c.items[0].v)} auf ${fmtG(up[0].c.items[up[0].c.items.length - 1].v)}).`;
+    if (down.length) s += ` Bei ${down.map(x => x.c.title).join(' und ')} sind die letzten Noten schlechter geworden (von ${fmtG(down[0].c.items[0].v)} auf ${fmtG(down[0].c.items[down[0].c.items.length - 1].v)}).`;
+    absatz.push(s);
+    if (t >= 4.5) gespraech.push(`In ${fach} ist ein Nicht genügend möglich. Frühwarnung ansprechen und gemeinsam überlegen, was bis zum Semester noch geht.`);
+    else if (t > 3.5) gespraech.push(`In ${fach} ist der Schnitt knapp. Regelmäßiges Üben zu Hause würde helfen.`);
+    if (down.length) gespraech.push(`Nachfragen, woran es bei ${down.map(x => x.c.title).join(' und ')} zuletzt gelegen hat.`);
+  });
+  if (!st.grades.length) absatz.push(`Für ${name} sind noch keine Noten eingetragen.`);
+  // 2. Arbeitshaltung
+  const g = markGroups(st);
+  const arb = [];
+  const hTot = g.hue.reduce((n, m) => n + m.total, 0), hOk = okCount(g.hue, /^(OK|Nachgereicht)$/i);
+  if (hTot) {
+    const p = Math.round(hOk / hTot * 100), fehlt = hTot - hOk;
+    if (p >= 95) arb.push(`Die Hausübungen sind vollständig da (${hOk} von ${hTot}).`);
+    else if (p >= 80) arb.push(`Die Hausübungen bringt ${name} meistens (${hOk} von ${hTot}).`);
+    else { arb.push(`Bei den Hausübungen fehlen ${fehlt} von ${hTot}.`); gespraech.push(`Hausübungen: ${fehlt} von ${hTot} fehlen. Mit den Eltern vereinbaren, wie das zu Hause kontrolliert wird.`); }
+  }
+  const mTot = g.mat.reduce((n, m) => n + m.total, 0), mOk = okCount(g.mat, /^OK$/i);
+  if (mTot) {
+    const fehlt = mTot - mOk;
+    if (!fehlt) arb.push(`Das Material ist immer dabei.`);
+    else if (fehlt <= 2) arb.push(`Das Material hat ${fehlt === 1 ? 'einmal' : 'zweimal'} gefehlt.`);
+    else { arb.push(`Das Material hat ${fehlt}-mal gefehlt.`); gespraech.push(`Material: ${fehlt}-mal vergessen. Schultasche am Vorabend gemeinsam packen.`); }
+  }
+  const mit = g.mit;
+  if (mit.length) {
+    const gut = styleCount(mit, 'good'), mittel = styleCount(mit, 'mid'), schlecht = styleCount(mit, 'bad'), sum = gut + mittel + schlecht;
+    const titel = [...new Set(mit.map(m => m.col.title))].join(', ');
+    if (sum) {
+      if (gut / sum >= 0.6 && schlecht / sum <= 0.15) arb.push(`Bei ${titel} gab es überwiegend Plus (${gut}× +, ${mittel}× ~, ${schlecht}× −).`);
+      else if (schlecht / sum >= 0.35) { arb.push(`Bei ${titel} überwiegen die Minus (${gut}× +, ${mittel}× ~, ${schlecht}× −).`); gespraech.push(`Mitarbeit im Unterricht ist ausbaufähig. Konkrete Situationen schildern.`); }
+      else arb.push(`Bei ${titel} ist das Bild gemischt (${gut}× +, ${mittel}× ~, ${schlecht}× −).`);
+    }
+  }
+  if (arb.length) absatz.push(arb.join(' '));
+  // 3. Fehlstunden
+  const fs = st.att.a + st.att.e;
+  if (fs || st.att.l) {
+    let s = fs ? `${name} hat ${fs === 1 ? 'eine Stunde' : fs + ' Stunden'} gefehlt${st.att.e === fs ? (fs === 1 ? ', entschuldigt' : ', alle entschuldigt') : st.att.e ? `, davon ${st.att.e} entschuldigt` : ', nicht entschuldigt'}.` : '';
+    if (st.att.l) s += `${s ? ' ' : ''}${st.att.l === 1 ? 'Einmal' : st.att.l + '-mal'} kam ${name} zu spät.`;
+    absatz.push(s);
+    if (st.att.a) gespraech.push(st.att.a === 1 ? 'Eine Fehlstunde ist nicht entschuldigt.' : `${st.att.a} Fehlstunden sind nicht entschuldigt.`);
+  }
+  // 4. Eigene Beobachtungen aus Textspalten
+  const obs = g.text.flatMap(m => m.text.map(t => ({ d: t.d, v: t.v, col: m.col.title }))).filter(x => String(x.v).trim()).sort((a, b) => b.d.localeCompare(a.d)).slice(0, 3);
+  if (obs.length) absatz.push(`Notiert: ${obs.map(o => `${dm(o.d)} ${String(o.v).trim()}`).join('; ')}.`);
+  // Positives zuerst ins Gespräch
+  const stark = st.grades.filter(x => x.tot <= 2.5).map(x => x.c.subject || cname(x.c));
+  if (stark.length) gespraech.unshift(`Mit dem Positiven beginnen: ${stark.join(' und ')} ${stark.length > 1 ? 'laufen' : 'läuft'} gut.`);
+  else if (hTot && hOk / hTot >= 0.95) gespraech.unshift(`Mit dem Positiven beginnen: Die Hausübungen sind zuverlässig da.`);
+  return { absatz, gespraech };
+}
+function childSummaryText(ch) {
+  const { absatz, gespraech } = childSummary(ch);
+  return absatz.join('\n\n') + (gespraech.length ? '\n\nFür das Gespräch:\n' + gespraech.map(x => '- ' + x).join('\n') : '');
+}
+function childSummaryHtml(ch, print) {
+  const { absatz, gespraech } = childSummary(ch);
+  return `<div class="sec sumbox"><div class="row" style="justify-content:space-between;align-items:center"><h3>Zusammenfassung</h3>${print ? '' : `<div class="row" style="gap:6px"><button class="btn sm ghost" data-act="kid-sum-copy">${icon('copy')}Kopieren</button><button class="btn sm ghost" data-act="kid-sum-note">${icon('note')}In Notizen übernehmen</button></div>`}</div>
+    ${absatz.map(p => `<p>${esc(p)}</p>`).join('')}
+    ${gespraech.length ? `<div class="kicker" style="margin-top:8px">Für das Gespräch</div><ul>${gespraech.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+    ${print ? '' : `<div class="sub">Automatisch aus Noten, Mitschrift und Fehlstunden erstellt. Stand ${dmy(todayIso())}.</div>`}</div>`;
+}
 function childProfileHtml(ch, print) {
   const st = childStats(ch);
   const classes = [...new Set(ch.recs.map(r => r.cls.title))].join(', ');
@@ -1373,6 +1479,7 @@ function childProfileHtml(ch, print) {
   return `<div class="prof">
     <div class="row" style="justify-content:space-between;align-items:end"><div><h2 style="font-size:1.4rem">${esc(ch.s.first)} ${esc(ch.s.last)}</h2><div class="sub">${esc(classes)} · ${esc(D.year.title)}</div></div><div class="sub">Stand ${dmy(todayIso())}</div></div>
     <div class="tiles">${tiles}</div>
+    ${ui.kidSum || print ? childSummaryHtml(ch, print) : ''}
     ${charts ? `<div class="charts">${charts}</div>` : ''}
     ${detail.length ? `<div class="sec"><h3>Alle Einträge</h3><div class="scroll-x"><table class="st detail"><tbody>${detail.join('')}</tbody></table></div></div>` : '<div class="sec sub">Noch keine Noten oder Einträge.</div>'}
     ${st.empty.length ? `<div class="sub" style="margin-top:8px">Ohne Einträge: ${st.empty.map(esc).join(', ')}</div>` : ''}
@@ -1386,7 +1493,7 @@ function vKinder() {
   const shown = kids.filter(k => (!q || (k.s.first + ' ' + k.s.last).toLowerCase().includes(q)) && (!fcls || k.recs.some(r => r.cls.id === fcls)));
   const cur = kids.find(k => k.key === ui.kidKey) || shown[0];
   ui.kidKey = cur?.key;
-  return pageHead('Leistungsprofil', `${kids.length} Kinder`, `<button class="btn sm" data-act="kid-print" ${cur ? '' : 'disabled'}>${icon('print')}Dieses Kind drucken</button>`) + `
+  return pageHead('Leistungsprofil', `${kids.length} Kinder`, `<button class="btn sm ${ui.kidSum ? 'primary' : ''}" data-act="kid-sum" ${cur ? '' : 'disabled'}>${icon('note')}${ui.kidSum ? 'Zusammenfassung ausblenden' : 'Zusammenfassung'}</button><button class="btn sm" data-act="kid-print" ${cur ? '' : 'disabled'}>${icon('print')}Dieses Kind drucken</button>`) + `
   <div class="plan"><div class="card" style="padding:8px;display:grid;gap:8px;align-content:start">
     <input type="text" id="kid-q" placeholder="Name suchen" value="${esc(ui.kidQuery || '')}" data-bind="kidQuery" aria-label="Name suchen">
     <select data-bind="kidClass" aria-label="Klasse"><option value="">Alle Klassen</option>${D.classes.filter(k => k.students.length).map(k => `<option value="${k.id}" ${k.id === fcls ? 'selected' : ''}>${esc(k.title)}</option>`).join('')}</select>
@@ -2088,6 +2195,9 @@ const ACT = {
   'link-add': el => { const rte = el.closest('.row')?.nextElementSibling; if (rte?.matches('[data-rte]')) linkDialog(rte, !!el.dataset.od); },
   fmt: (el, ev) => { ev.preventDefault(); document.execCommand(el.dataset.cmd, false, null); },
   kid: el => { ui.kidKey = el.dataset.k; render(); },
+  'kid-sum': () => { ui.kidSum = !ui.kidSum; render(); },
+  'kid-sum-copy': () => { const ch = allChildren().find(k => k.key === ui.kidKey); if (!ch) return; const t = childSummaryText(ch); (navigator.clipboard?.writeText(t) || Promise.reject()).then(() => toast('Zusammenfassung kopiert'), () => toast('Kopieren hat nicht geklappt')); },
+  'kid-sum-note': () => { const ch = allChildren().find(k => k.key === ui.kidKey); if (!ch) return; const t = childSummaryText(ch); commit(() => { const n = D.childNotes[ch.key] || ''; D.childNotes[ch.key] = n ? n + '\n\n' + t : t; }); toast('In die Notizen übernommen'); },
   'kid-print': () => { const ch = allChildren().find(k => k.key === ui.kidKey); if (!ch) return; $('#page-style').textContent = '@page{size:A4 portrait;margin:14mm}'; $('#print-area').innerHTML = printChildren([ch]); setTimeout(() => window.print(), 50); },
   'pick-class': el => { ui.classId = el.dataset.id; render(); },
   'pick-gclass': el => { ui.gradeClass = el.dataset.id; ui.gradeCourse = null; render(); },
